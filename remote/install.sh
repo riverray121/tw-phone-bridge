@@ -12,8 +12,11 @@ LABEL=local.phoneremote
 git -C "$WS" fetch -q origin && git -C "$WS" checkout -q -f "$COMMIT"
 # Listen on loopback only: Tailscale Serve is the sole way in.
 sed -i '' "s/server.listen(port, () => {/server.listen(port, '127.0.0.1', () => {/" "$WS/src/server/services/HttpServer.ts"
+# Replace the server on the phone when Android restarts underneath it, and restart it when it dies.
+git -C "$WS" apply "$HERE/ws-scrcpy.patch"
+# ws 8.23.4 is not affected by GHSA-37g9-w4hg-h9qr.
 # express 4.22.3 is the first release without the vulnerable qs (GHSA-4mjr-xmp4-gh2g, GHSA-6pq8-jhm2-2vcw).
-(cd "$WS" && npm pkg set dependencies.express=4.22.3)
+(cd "$WS" && npm pkg set dependencies.express=4.22.3 dependencies.ws=8.23.4)
 cat > "$WS/build.config.override.json" <<'JSON'
 {
   "SCRCPY_LISTENS_ON_ALL_INTERFACES": false,
@@ -30,6 +33,8 @@ JSON
 "$CHROME" --headless=new --hide-scrollbars --window-size=512,512 --screenshot="$HERE/icon-512.png" "file://$HERE/icon.html" 2>/dev/null
 sips -z 180 180 icon-512.png --out icon-180.png >/dev/null
 cp app.html manifest.webmanifest icon-180.png icon-512.png "$WS/dist/public/"
+# The bare address opens the phone. The stream page itself is the same document with a hash.
+sed -i '' "s#<head>#<head><script>location.hash||location.replace('/app.html')</script>#" "$WS/dist/public/index.html"
 
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 cat > "$PLIST" <<PL

@@ -1,0 +1,86 @@
+diff --git a/src/server/goog-device/Device.ts b/src/server/goog-device/Device.ts
+index 027928b..9f29321 100644
+--- a/src/server/goog-device/Device.ts
++++ b/src/server/goog-device/Device.ts
+@@ -24,6 +24,8 @@ export interface DeviceEvents {
+ export class Device extends TypedEmitter<DeviceEvents> {
+     private static readonly INITIAL_UPDATE_TIMEOUT = 1500;
+     private static readonly MAX_UPDATES_COUNT = 7;
++    private static readonly SERVER_CHECK_INTERVAL = 15000;
++    private checkingServer = false;
+     private connected = true;
+     private pidDetectionVariant: PID_DETECTION = PID_DETECTION.UNKNOWN;
+     private client: AdbKitClient;
+@@ -55,8 +57,23 @@ export class Device extends TypedEmitter<DeviceEvents> {
+         };
+         this.client = AdbExtended.createClient();
+         this.setState(state);
++        setInterval(this.checkServer, Device.SERVER_CHECK_INTERVAL);
+     }
+ 
++    private checkServer = async (): Promise<void> => {
++        if (!this.connected || !this.spawnServer || this.updateTimeoutId || this.checkingServer) {
++            return;
++        }
++        this.checkingServer = true;
++        try {
++            await this.startServer();
++        } catch (error: any) {
++            console.error(this.TAG, `Server check failed: ${error.message}`);
++        } finally {
++            this.checkingServer = false;
++        }
++    };
++
+     public setState(state: string): void {
+         if (state === 'device') {
+             this.connected = true;
+diff --git a/src/server/goog-device/ScrcpyServer.ts b/src/server/goog-device/ScrcpyServer.ts
+index e7a500d..073eaa9 100644
+--- a/src/server/goog-device/ScrcpyServer.ts
++++ b/src/server/goog-device/ScrcpyServer.ts
+@@ -61,6 +61,20 @@ export class ScrcpyServer {
+         });
+     }
+ 
++    // Field 22 of /proc/<pid>/stat: start time in clock ticks since boot.
++    private static async getStartTime(device: Device, pid: number): Promise<number | undefined> {
++        const stat = await device.runShellCommandAdbKit(`cat /proc/${pid}/stat`);
++        const ticks = parseInt(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19], 10);
++        return isNaN(ticks) ? undefined : ticks;
++    }
++
++    // Android can restart system_server without a reboot. A scrcpy server that outlives it holds dead
++    // binder handles: it accepts viewers but never sends video.
++    private static async getSystemStartTime(device: Device): Promise<number | undefined> {
++        const pids = await device.getPidOf('system_server');
++        return pids?.length ? this.getStartTime(device, pids[0]) : undefined;
++    }
++
+     public static async getServerPid(device: Device): Promise<number[] | undefined> {
+         if (!device.isConnected()) {
+             return;
+@@ -70,8 +84,9 @@ export class ScrcpyServer {
+             return;
+         }
+         const serverPid: number[] = [];
++        const systemStart = await this.getSystemStartTime(device);
+         const promises = list.map((pid) => {
+-            return device.runShellCommandAdbKit(`cat /proc/${pid}/cmdline`).then((output) => {
++            return device.runShellCommandAdbKit(`cat /proc/${pid}/cmdline`).then(async (output) => {
+                 const args = output.split('\0');
+                 if (!args.length || args[0] !== SERVER_PROCESS_NAME) {
+                     return;
+@@ -85,6 +100,12 @@ export class ScrcpyServer {
+                     return;
+                 }
+                 const versionString = args[1];
++                const start = await this.getStartTime(device, pid);
++                if (start !== undefined && systemStart !== undefined && start < systemStart) {
++                    console.log(device.TAG, `Server (PID: ${pid}) is older than system_server. Perform kill now`);
++                    await device.killProcess(pid);
++                    return;
++                }
+                 if (versionString === SERVER_VERSION) {
+                     serverPid.push(pid);
+                 } else {
